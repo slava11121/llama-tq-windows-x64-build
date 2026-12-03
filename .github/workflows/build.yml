@@ -34,6 +34,109 @@ jobs:
           if ((git -C $src rev-parse HEAD).Trim() -ne $env:LLAMA_TQ_REVISION) {
             throw 'Unexpected source revision'
           }
+          $patchScript = Join-Path $env:RUNNER_TEMP 'patch-training.py'
+          @'
+          from pathlib import Path
+          import sys
+          
+          source = Path(sys.argv[1])
+          
+          
+          def replace_once(text, old, new, path):
+              if text.count(old) != 1:
+                  raise ValueError(f"{path}: expected exactly one matching source fragment")
+              return text.replace(old, new, 1)
+          
+          
+          def edit(relative, replacements):
+              path = source / relative
+              text = path.read_text(encoding="utf-8")
+              for old, new in replacements:
+                  text = replace_once(text, old, new, path)
+              path.write_text(text, encoding="utf-8", newline="\n")
+          
+          
+          edit("src/llama-adapter.cpp", [
+              ('#include "llama-adapter.h"', '#include "llama-adapter.h"\n\n#include <filesystem>'),
+              (
+                  '    const bool ok = gguf_write_to_file(ctx_gguf, path_tmp.c_str(), /*only_meta=*/false) &&\n'
+                  '                    std::rename(path_tmp.c_str(), path_lora) == 0;',
+                  '    const bool written = gguf_write_to_file(ctx_gguf, path_tmp.c_str(), /*only_meta=*/false);\n'
+                  '    std::error_code rename_error;\n'
+                  '    if (written) {\n'
+                  '        std::filesystem::rename(path_tmp, path_lora, rename_error);\n'
+                  '    }\n'
+                  '    const bool ok = written && !rename_error;',
+              ),
+          ])
+          
+          edit("ggml/src/ggml-opt.cpp", [
+              ('#include "ggml-opt.h"', '#include "ggml-opt.h"\n\n#include <filesystem>'),
+              (
+                  '    const bool ok = gguf_write_to_file(gguf, fname_tmp.c_str(), false) && std::rename(fname_tmp.c_str(), fname) == 0;',
+                  '    const bool written = gguf_write_to_file(gguf, fname_tmp.c_str(), false);\n'
+                  '    std::error_code rename_error;\n'
+                  '    if (written) {\n'
+                  '        std::filesystem::rename(fname_tmp, fname, rename_error);\n'
+                  '    }\n'
+                  '    const bool ok = written && !rename_error;',
+              ),
+          ])
+          
+          edit("examples/training/finetune.cpp", [
+              ('#include <fstream>', '#include <filesystem>\n#include <fstream>'),
+              (
+                  '        if (!ok || std::rename(state_tmp.c_str(), (cs.path + ".state").c_str()) != 0) {',
+                  '        std::error_code rename_error;\n'
+                  '        if (ok) {\n'
+                  '            std::filesystem::rename(state_tmp, cs.path + ".state", rename_error);\n'
+                  '        }\n'
+                  '        if (!ok || rename_error) {',
+              ),
+              (
+                  '    int64_t n_padding = 0;',
+                  '    const bool isolate_chats = getenv("LLAMA_FINETUNE_ISOLATE_CHATS") != nullptr;\n'
+                  '    if (isolate_chats && window <= 0) {\n'
+                  '        LOG_ERR("%s: isolated chats require full context windows\\n", __func__);\n'
+                  '        return false;\n'
+                  '    }\n'
+                  '    int64_t n_padding = 0;',
+              ),
+              (
+                  '            if (j.contains("text")) {',
+                  '            if (j.contains("text")) {\n'
+                  '                if (isolate_chats) {\n'
+                  '                    LOG_ERR("%s: isolated chat data must contain only chat messages\\n", __func__);\n'
+                  '                    return false;\n'
+                  '                }',
+              ),
+              (
+                  '            append(conv, conv_train);',
+                  '            if (isolate_chats && conv.size() > static_cast<size_t>(window)) {\n'
+                  '                LOG_ERR("%s: line %" PRId64 " exceeds its isolated context window\\n", __func__, n_lines);\n'
+                  '                return false;\n'
+                  '            }\n'
+                  '            append(conv, conv_train);\n'
+                  '            if (isolate_chats) {\n'
+                  '                const size_t width = static_cast<size_t>(window);\n'
+                  '                const size_t count = (width - tokens.size() % width) % width;\n'
+                  '                tokens.insert(tokens.end(), count, pad);\n'
+                  '                train.insert(train.end(), count, 0);\n'
+                  '                n_padding += count;\n'
+                  '            }',
+              ),
+              (
+                  '    if (n_skipped > 0 && n_chat == 0) {',
+                  '    if (isolate_chats && n_skipped > 0) {\n'
+                  '        LOG_ERR("%s: rejected input with skipped isolated chats\\n", __func__);\n'
+                  '        return false;\n'
+                  '    }\n'
+                  '    if (n_skipped > 0 && n_chat == 0) {',
+              ),
+          ])
+          '@ | Set-Content -LiteralPath $patchScript -Encoding utf8NoBOM
+          python $patchScript $src
+          git -C $src diff --check
           $options = @(
             '-DBUILD_SHARED_LIBS=OFF'
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
@@ -70,6 +173,7 @@ jobs:
           & (Join-Path $package.FullName 'llama-server.exe') --version
           Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination $package.FullName
           cmake --version
+          git -C $src diff | Set-Content -LiteralPath (Join-Path $package.FullName 'training.patch') -Encoding utf8NoBOM
           "source=$env:LLAMA_TQ_REVISION" | Set-Content -LiteralPath (Join-Path $package.FullName 'source.txt') -Encoding ascii
           Get-ChildItem -LiteralPath $package.FullName -Filter '*.exe' -File | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
