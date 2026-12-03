@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 50
+    timeout-minutes: 70
     env:
       LLAMA_TQ_REVISION: fed4890a4ccd775d5c04b921720eda947d990f7d
       LLAMA_TQ_VERSION: v2026.10.31
@@ -179,6 +179,8 @@ jobs:
             '-DGGML_OPENMP=OFF'
             '-DGGML_CUDA=ON'
             '-DGGML_CUDA_NCCL=OFF'
+            '-DGGML_CUDA_FA=OFF'
+            '-DCMAKE_CUDA_FLAGS=-w'
             '-DGGML_CUDA_GRAPHS=OFF'
             '-DCMAKE_CUDA_ARCHITECTURES=86'
             "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
@@ -199,7 +201,7 @@ jobs:
           Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           cmake -S $src -B $build -G Ninja @options
-          cmake --build $build --config Release --target llama-finetune llama-server --parallel 2
+          cmake --build $build --config Release --target llama-finetune llama-server --parallel 4
 
       - name: Test executables and package
         shell: pwsh
