@@ -1,0 +1,84 @@
+name: Build llama-tq for Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llama-tq-windows-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    env:
+      LLAMA_TQ_REVISION: fed4890a4ccd775d5c04b921720eda947d990f7d
+      LLAMA_TQ_VERSION: v2026.10.31
+    steps:
+      - name: Fetch pinned public source and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = Join-Path $env:RUNNER_TEMP 'llama-tq-src'
+          $build = Join-Path $env:RUNNER_TEMP 'llama-tq-build'
+          git init $src
+          git -C $src fetch --no-tags --depth=1 https://github.com/LL4nc33/llama-tq.git $env:LLAMA_TQ_REVISION
+          git -C $src checkout --detach FETCH_HEAD
+          if ((git -C $src rev-parse HEAD).Trim() -ne $env:LLAMA_TQ_REVISION) {
+            throw 'Unexpected source revision'
+          }
+          $options = @(
+            '-DBUILD_SHARED_LIBS=OFF'
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+            '-DGGML_NATIVE=OFF'
+            '-DGGML_AVX2=ON'
+            '-DGGML_OPENMP=OFF'
+            '-DGGML_CUDA=OFF'
+            '-DGGML_VULKAN=OFF'
+            '-DLLAMA_BUILD_EXAMPLES=ON'
+            '-DLLAMA_BUILD_TOOLS=ON'
+            '-DLLAMA_BUILD_SERVER=ON'
+            '-DLLAMA_BUILD_WEBUI=OFF'
+            '-DLLAMA_BUILD_TESTS=OFF'
+            '-DLLAMA_OPENSSL=OFF'
+            "-DLLAMA_TQ_VERSION=$env:LLAMA_TQ_VERSION"
+          )
+          cmake -S $src -B $build -G 'Visual Studio 17 2022' -A x64 @options
+          cmake --build $build --config Release --target llama-finetune llama-server --parallel 2
+
+      - name: Test executables and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = Join-Path $env:RUNNER_TEMP 'llama-tq-src'
+          $build = Join-Path $env:RUNNER_TEMP 'llama-tq-build'
+          $package = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'package')
+          foreach ($name in @('llama-finetune.exe', 'llama-server.exe')) {
+            $binaries = @(Get-ChildItem -LiteralPath $build -Filter $name -File -Recurse)
+            if ($binaries.Count -ne 1) { throw "Expected one Release binary for $name" }
+            Copy-Item -LiteralPath $binaries[0].FullName -Destination $package.FullName
+          }
+          & (Join-Path $package.FullName 'llama-finetune.exe') --version
+          & (Join-Path $package.FullName 'llama-server.exe') --version
+          Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination $package.FullName
+          cmake --version
+          "source=$env:LLAMA_TQ_REVISION" | Set-Content -LiteralPath (Join-Path $package.FullName 'source.txt') -Encoding ascii
+          Get-ChildItem -LiteralPath $package.FullName -Filter '*.exe' -File | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath (Join-Path $package.FullName 'sha256.txt') -Encoding ascii
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llama-tq-windows-x64-cpu
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
