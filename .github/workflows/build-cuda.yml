@@ -1,0 +1,233 @@
+name: Build llama-tq CUDA for Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-cuda.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llama-tq-windows-x64-cuda
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    env:
+      LLAMA_TQ_REVISION: fed4890a4ccd775d5c04b921720eda947d990f7d
+      LLAMA_TQ_VERSION: v2026.10.31
+    steps:
+      - name: Prepare CUDA 12.8 compiler on the runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $remote = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $kit = Join-Path $env:RUNNER_TEMP 'cuda-12.8.1'
+          $null = New-Item -ItemType Directory -Path $kit
+          $packages = [ordered]@{
+            'cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.90-archive.zip' = 'bd8548fa1ae82f92910bebc3079e14bd58c5a92aa64596d46bd610a478cb39d7'
+            'cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip' = '4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b'
+            'cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.93-archive.zip' = '9fdc70b4271ed9aad4d64cd7076a7d96ec36512d074b9995fe638de669197391'
+            'libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip' = '57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa'
+          }
+          foreach ($part in $packages.GetEnumerator()) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($part.Key)
+            $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+            curl.exe --fail --location --retry 3 "$remote/$($part.Key)" --output $zip
+            if ((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant() -ne $part.Value) {
+              throw "CUDA archive digest mismatch: $name"
+            }
+            $partRoot = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "$name-extract")
+            tar.exe -xf $zip -C $partRoot.FullName
+            $component = Get-ChildItem -LiteralPath $partRoot.FullName -Directory | Select-Object -First 1
+            foreach ($folder in Get-ChildItem -LiteralPath $component.FullName -Directory) {
+              $target = Join-Path $kit $folder.Name
+              $null = New-Item -ItemType Directory -Path $target -Force
+              Get-ChildItem -LiteralPath $folder.FullName | Copy-Item -Destination $target -Recurse -Force
+            }
+          }
+          & (Join-Path $kit 'bin\nvcc.exe') --version
+          "CUDA_PATH=$kit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $kit 'bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Fetch pinned public source and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = Join-Path $env:RUNNER_TEMP 'llama-tq-src'
+          $build = Join-Path $env:RUNNER_TEMP 'llama-tq-build'
+          git init $src
+          git -C $src fetch --no-tags --depth=1 https://github.com/LL4nc33/llama-tq.git $env:LLAMA_TQ_REVISION
+          git -C $src checkout --detach FETCH_HEAD
+          if ((git -C $src rev-parse HEAD).Trim() -ne $env:LLAMA_TQ_REVISION) {
+            throw 'Unexpected source revision'
+          }
+          $patchScript = Join-Path $env:RUNNER_TEMP 'patch-training.py'
+          @'
+          from pathlib import Path
+          import sys
+          
+          source = Path(sys.argv[1])
+          
+          
+          def replace_once(text, old, new, path):
+              if text.count(old) != 1:
+                  raise ValueError(f"{path}: expected exactly one matching source fragment")
+              return text.replace(old, new, 1)
+          
+          
+          def edit(relative, replacements):
+              path = source / relative
+              text = path.read_text(encoding="utf-8")
+              for old, new in replacements:
+                  text = replace_once(text, old, new, path)
+              path.write_text(text, encoding="utf-8", newline="\n")
+          
+          
+          edit("src/llama-adapter.cpp", [
+              ('#include "llama-adapter.h"', '#include "llama-adapter.h"\n\n#include <filesystem>'),
+              (
+                  '    const bool ok = gguf_write_to_file(ctx_gguf, path_tmp.c_str(), /*only_meta=*/false) &&\n'
+                  '                    std::rename(path_tmp.c_str(), path_lora) == 0;',
+                  '    const bool written = gguf_write_to_file(ctx_gguf, path_tmp.c_str(), /*only_meta=*/false);\n'
+                  '    std::error_code rename_error;\n'
+                  '    if (written) {\n'
+                  '        std::filesystem::rename(path_tmp, path_lora, rename_error);\n'
+                  '    }\n'
+                  '    const bool ok = written && !rename_error;',
+              ),
+          ])
+          
+          edit("ggml/src/ggml-opt.cpp", [
+              ('#include "ggml-opt.h"', '#include "ggml-opt.h"\n\n#include <filesystem>'),
+              (
+                  '    const bool ok = gguf_write_to_file(gguf, fname_tmp.c_str(), false) && std::rename(fname_tmp.c_str(), fname) == 0;',
+                  '    const bool written = gguf_write_to_file(gguf, fname_tmp.c_str(), false);\n'
+                  '    std::error_code rename_error;\n'
+                  '    if (written) {\n'
+                  '        std::filesystem::rename(fname_tmp, fname, rename_error);\n'
+                  '    }\n'
+                  '    const bool ok = written && !rename_error;',
+              ),
+          ])
+          
+          edit("examples/training/finetune.cpp", [
+              ('#include <fstream>', '#include <filesystem>\n#include <fstream>'),
+              (
+                  '        if (!ok || std::rename(state_tmp.c_str(), (cs.path + ".state").c_str()) != 0) {',
+                  '        std::error_code rename_error;\n'
+                  '        if (ok) {\n'
+                  '            std::filesystem::rename(state_tmp, cs.path + ".state", rename_error);\n'
+                  '        }\n'
+                  '        if (!ok || rename_error) {',
+              ),
+              (
+                  '    int64_t n_padding = 0;',
+                  '    const bool isolate_chats = getenv("LLAMA_FINETUNE_ISOLATE_CHATS") != nullptr;\n'
+                  '    if (isolate_chats && window <= 0) {\n'
+                  '        LOG_ERR("%s: isolated chats require full context windows\\n", __func__);\n'
+                  '        return false;\n'
+                  '    }\n'
+                  '    int64_t n_padding = 0;',
+              ),
+              (
+                  '            if (j.contains("text")) {',
+                  '            if (j.contains("text")) {\n'
+                  '                if (isolate_chats) {\n'
+                  '                    LOG_ERR("%s: isolated chat data must contain only chat messages\\n", __func__);\n'
+                  '                    return false;\n'
+                  '                }',
+              ),
+              (
+                  '            append(conv, conv_train);',
+                  '            if (isolate_chats && conv.size() > static_cast<size_t>(window)) {\n'
+                  '                LOG_ERR("%s: line %" PRId64 " exceeds its isolated context window\\n", __func__, n_lines);\n'
+                  '                return false;\n'
+                  '            }\n'
+                  '            append(conv, conv_train);\n'
+                  '            if (isolate_chats) {\n'
+                  '                const size_t width = static_cast<size_t>(window);\n'
+                  '                const size_t count = (width - tokens.size() % width) % width;\n'
+                  '                tokens.insert(tokens.end(), count, pad);\n'
+                  '                train.insert(train.end(), count, 0);\n'
+                  '                n_padding += count;\n'
+                  '            }',
+              ),
+              (
+                  '    if (n_skipped > 0 && n_chat == 0) {',
+                  '    if (isolate_chats && n_skipped > 0) {\n'
+                  '        LOG_ERR("%s: rejected input with skipped isolated chats\\n", __func__);\n'
+                  '        return false;\n'
+                  '    }\n'
+                  '    if (n_skipped > 0 && n_chat == 0) {',
+              ),
+          ])
+          '@ | Set-Content -LiteralPath $patchScript -Encoding utf8NoBOM
+          python $patchScript $src
+          git -C $src diff --check
+          $options = @(
+            '-DBUILD_SHARED_LIBS=OFF'
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+            '-DGGML_NATIVE=OFF'
+            '-DGGML_AVX2=ON'
+            '-DGGML_OPENMP=OFF'
+            '-DGGML_CUDA=ON'
+            '-DGGML_CUDA_NCCL=OFF'
+            '-DGGML_CUDA_GRAPHS=OFF'
+            '-DCMAKE_CUDA_ARCHITECTURES=86'
+            "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
+            "-DCMAKE_CUDA_COMPILER=$(Join-Path $env:CUDA_PATH 'bin/nvcc.exe')"
+            '-DCMAKE_BUILD_TYPE=Release'
+            '-DGGML_VULKAN=OFF'
+            '-DLLAMA_BUILD_EXAMPLES=ON'
+            '-DLLAMA_BUILD_TOOLS=ON'
+            '-DLLAMA_BUILD_SERVER=ON'
+            '-DLLAMA_BUILD_WEBUI=OFF'
+            '-DLLAMA_BUILD_TESTS=OFF'
+            '-DLLAMA_OPENSSL=OFF'
+            "-DLLAMA_TQ_VERSION=$env:LLAMA_TQ_VERSION"
+          )
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'MSVC v143 was not found' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cmake -S $src -B $build -G Ninja @options
+          cmake --build $build --config Release --target llama-finetune llama-server --parallel 2
+
+      - name: Test executables and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = Join-Path $env:RUNNER_TEMP 'llama-tq-src'
+          $build = Join-Path $env:RUNNER_TEMP 'llama-tq-build'
+          $package = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'package')
+          foreach ($name in @('llama-finetune.exe', 'llama-server.exe')) {
+            $binaries = @(Get-ChildItem -LiteralPath $build -Filter $name -File -Recurse)
+            if ($binaries.Count -ne 1) { throw "Expected one Release binary for $name" }
+            Copy-Item -LiteralPath $binaries[0].FullName -Destination $package.FullName
+          }
+          & (Join-Path $package.FullName 'llama-finetune.exe') --version
+          & (Join-Path $package.FullName 'llama-server.exe') --version
+          Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination $package.FullName
+          cmake --version
+          git -C $src diff | Set-Content -LiteralPath (Join-Path $package.FullName 'training.patch') -Encoding utf8NoBOM
+          "source=$env:LLAMA_TQ_REVISION" | Set-Content -LiteralPath (Join-Path $package.FullName 'source.txt') -Encoding ascii
+          Get-ChildItem -LiteralPath $package.FullName -Filter '*.exe' -File | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath (Join-Path $package.FullName 'sha256.txt') -Encoding ascii
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: llama-tq-windows-x64-cuda
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
